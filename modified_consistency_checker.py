@@ -6,12 +6,12 @@ from transformers import pipeline
 from sentence_transformers import SentenceTransformer
 
 
-# -----------------------------
-# NEW: epistemic labels
-# -----------------------------
-SUPPORTS = "supports"
-CONTRADICTS = "contradicts"
-NEUTRAL = "neutral"
+# =====================
+# Epistemic labels
+# =====================
+SUPPORT = "SUPPORT"
+CONTRADICTION = "CONTRADICTION"
+NEUTRAL = "NEUTRAL"
 
 
 def normalize_book_name(name):
@@ -24,112 +24,170 @@ def normalize_book_name(name):
 class ConsistencyChecker:
     def __init__(
         self,
-        chunk_df,
-        embedding_model_name="all-MiniLM-L6-v2",
-        strong_contradiction_threshold=0.85,
-        strong_support_threshold=0.35,
-        claim_contradiction_threshold=1.2,
-        lr_model=None,
-        lr_escalation_threshold=0.7
+        novel_chunks_path="novel_chunks.csv",
+        embeddings_path="embeddings.npy",
+        model_name="all-MiniLM-L6-v2",
     ):
-        self.chunk_df = chunk_df
-        self.embedder = SentenceTransformer(embedding_model_name)
+        self.novel_df = pd.read_csv(novel_chunks_path)
+        self.embeddings = np.load(embeddings_path).astype("float32")
 
-        self.STRONG_CONTRADICTION_THRESHOLD = strong_contradiction_threshold
-        self.STRONG_SUPPORT_THRESHOLD = strong_support_threshold
-        self.CLAIM_CONTRADICTION_THRESHOLD = claim_contradiction_threshold
-
-        self.lr_model = lr_model
-        self.LR_ESCALATION_THRESHOLD = lr_escalation_threshold
-
-        self.index, self.embeddings = self._build_faiss_index()
-
-    def _build_faiss_index(self):
-        embeddings = np.vstack(self.chunk_df["embedding"].values).astype("float32")
-        index = faiss.IndexFlatIP(embeddings.shape[1])
-        index.add(embeddings)
-        return index, embeddings
-
-    # -----------------------------
-    # NEW: epistemic chunk classifier
-    # -----------------------------
-    def _classify_chunk(self, similarity, lr_features=None):
-        # Strong signals: core logic dominates
-        if similarity >= self.STRONG_CONTRADICTION_THRESHOLD:
-            return CONTRADICTS, similarity
-
-        if similarity <= self.STRONG_SUPPORT_THRESHOLD:
-            return SUPPORTS, 1.0 - similarity
-
-        # Mid-zone: explicitly NEUTRAL unless escalated
-        if self.lr_model is None or lr_features is None:
-            return NEUTRAL, 0.0
-
-        lr_prob = self.lr_model.predict_proba([lr_features])[0][1]
-
-        if lr_prob >= self.LR_ESCALATION_THRESHOLD:
-            return CONTRADICTS, lr_prob
-
-        return NEUTRAL, lr_prob
-
-    def check_consistency(self, book_name, backstory, top_k=5):
-        book_name = normalize_book_name(book_name)
-        subset = self.chunk_df[self.chunk_df["book"] == book_name]
-
-        if subset.empty:
-            return {
-                "label": None,
-                "reason": "Book not found",
-                "trigger": "missing_book",
-                "evidence": []
-            }
-
-        backstory_embedding = self.embedder.encode([backstory]).astype("float32")
-        scores, indices = self.index.search(backstory_embedding, top_k)
-
-        evidence = []
-        claim_chunk_results = []
-
-        for score, idx in zip(scores[0], indices[0]):
-            chunk = subset.iloc[idx]
-            similarity = float(score)
-
-            # Existing feature vector preserved
-            lr_features = np.array([similarity])
-
-            label, confidence = self._classify_chunk(similarity, lr_features)
-
-            evidence.append({
-                "chunk": chunk["text"],
-                "similarity": similarity,
-                "epistemic_label": label,
-                "confidence": confidence
-            })
-
-            claim_chunk_results.append((label, confidence))
-
-        # -----------------------------
-        # NEW: cumulative contradiction logic
-        # -----------------------------
-        contradiction_score = sum(
-            conf for lbl, conf in claim_chunk_results
-            if lbl == CONTRADICTS
+        self.embedder = SentenceTransformer(model_name)
+        self.nli = pipeline(
+            "text-classification",
+            model="roberta-large-mnli",
+            truncation=True,
+            max_length=512
         )
 
-        if contradiction_score >= self.CLAIM_CONTRADICTION_THRESHOLD:
+        self.book_cache = {}
+
+        # =====================
+        # Thresholds (unchanged)
+        # =====================
+        self.hard_sim_gate = 0.50
+
+        self.strong_weighted = 0.50
+        self.medium_weighted = 0.40
+        self.sum_weighted_threshold = 0.90
+
+        self._build_all_book_indices()
+
+    def _build_all_book_indices(self):
+        self.novel_df["norm_book"] = self.novel_df["book_name"].apply(normalize_book_name)
+
+        for book_name, group in self.novel_df.groupby("norm_book"):
+            idxs = group.index.tolist()
+            chunk_texts = group["chunk"].tolist()
+            chunk_embs = self.embeddings[idxs]
+
+            dim = chunk_embs.shape[1]
+            index = faiss.IndexFlatIP(dim)
+
+            faiss.normalize_L2(chunk_embs)
+            index.add(chunk_embs)
+
+            self.book_cache[book_name] = {
+                "index": index,
+                "chunks": chunk_texts,
+            }
+
+        print(f"Built FAISS indices for {len(self.book_cache)} books.")
+
+    def retrieve(self, book_name, query, k=5):
+        if book_name not in self.book_cache:
+            raise ValueError(f"Book '{book_name}' not found.")
+
+        data = self.book_cache[book_name]
+        index = data["index"]
+        chunks = data["chunks"]
+
+        q_emb = self.embedder.encode([query], normalize_embeddings=True)
+        q_emb = np.array(q_emb).astype("float32")
+
+        scores, indices = index.search(q_emb, k)
+
+        results = []
+        for i, s in zip(indices[0], scores[0]):
+            results.append({"chunk": chunks[i], "similarity": float(s)})
+
+        return results
+
+    def nli_check(self, premise, hypothesis):
+        text = f"{premise} </s></s> {hypothesis}"
+        out = self.nli(text)[0]
+        return out["label"], float(out["score"])
+
+    def predict_row(self, row, k=5):
+        book_name = normalize_book_name(row["book_name"])
+        backstory = str(row["content"])
+        caption = str(row.get("caption", ""))
+
+        query = (
+            caption + ". " + backstory
+            if caption.strip() and caption.lower() != "nan"
+            else backstory
+        )
+
+        retrieved = self.retrieve(book_name, query, k=k)
+
+        evidence = []
+        contradiction_scores = []
+        contradiction_count = 0
+        medium_hits = 0
+
+        for r in retrieved:
+            sim = r["similarity"]
+            if sim < self.hard_sim_gate:
+                continue
+
+            nli_label, nli_score = self.nli_check(r["chunk"], backstory)
+            weighted = sim * nli_score
+
+            if nli_label == "CONTRADICTION":
+                epistemic = CONTRADICTION
+            elif nli_label == "ENTAILMENT":
+                epistemic = SUPPORT
+            else:
+                epistemic = NEUTRAL
+
+            rec = {
+                "chunk": r["chunk"],
+                "similarity": sim,
+                "label": epistemic,
+                "nli_label": nli_label,
+                "score": nli_score,
+                "weighted_score": weighted
+            }
+
+            evidence.append(rec)
+
+            if epistemic == CONTRADICTION:
+                contradiction_scores.append(weighted)
+                contradiction_count += 1
+
+            if weighted >= self.medium_weighted:
+                medium_hits += 1
+
+        # =====================
+        # Strong local contradiction
+        # =====================
+        if any(w >= self.strong_weighted for w in contradiction_scores):
             return {
                 "label": 0,
-                "reason": "Cumulative contradiction across multiple chunks.",
-                "trigger": "cumulative",
-                "contradiction_score": contradiction_score,
+                "reason": "Strong local contradiction detected.",
+                "trigger": "strong_weighted",
                 "evidence": evidence
             }
 
-        # Explicit neutral outcome (not forced)
+        # =====================
+        # NEW: cumulative contradiction
+        # =====================
+        sum_weighted = sum(contradiction_scores)
+        if sum_weighted >= self.sum_weighted_threshold:
+            return {
+                "label": 0,
+                "reason": "Cumulative weak contradictions across chunks.",
+                "trigger": "cumulative_contradiction",
+                "evidence": evidence
+            }
+
+        # =====================
+        # No contradiction evidence
+        # =====================
+        if contradiction_count == 0:
+            return {
+                "label": 1,
+                "reason": "No contradiction evidence found.",
+                "trigger": "no_contradiction",
+                "evidence": evidence
+            }
+
+        # =====================
+        # Ambiguous → classifier
+        # =====================
         return {
-            "label": 1,
-            "reason": "No cumulative contradiction detected.",
-            "trigger": "consistent",
-            "contradiction_score": contradiction_score,
+            "label": None,
+            "reason": "Ambiguous evidence; defer to classifier.",
+            "trigger": "classifier",
             "evidence": evidence
         }
