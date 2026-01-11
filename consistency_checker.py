@@ -1,29 +1,16 @@
 import pandas as pd
 import numpy as np
 import faiss
-import re
 from transformers import pipeline
 from sentence_transformers import SentenceTransformer
 
 
-def normalize_book_name(name):
-    name = str(name).lower().strip()
-    name = re.sub(r"[^a-z0-9 ]", "", name)
-    name = re.sub(r"\s+", " ", name)
-    return name
+def normalize_book_name(s):
+    return str(s).strip().lower()
 
 
 class ConsistencyChecker:
-    def __init__(
-        self,
-        novel_chunks_path="novel_chunks.csv",
-        embeddings_path="embeddings.npy",
-        model_name="all-MiniLM-L6-v2",
-    ):
-        self.novel_df = pd.read_csv(novel_chunks_path)
-        self.embeddings = np.load(embeddings_path).astype("float32")
-
-        self.embedder = SentenceTransformer(model_name)
+    def __init__(self):
         self.nli = pipeline(
             "text-classification",
             model="roberta-large-mnli",
@@ -31,54 +18,57 @@ class ConsistencyChecker:
             max_length=512
         )
 
-        self.book_cache = {}
+        self.embedder = SentenceTransformer("all-MiniLM-L6-v2")
 
-        # FINAL thresholds
-        self.hard_sim_gate = 0.50
-        self.strong_nli = 0.85
-        self.strong_sim = 0.85
-        self.medium_nli = 0.80
-        self.medium_sim = 0.80
-
-        self._build_all_book_indices()
-
-    def _build_all_book_indices(self):
+        self.novel_df = pd.read_csv("novel_chunks.csv")
         self.novel_df["norm_book"] = self.novel_df["book_name"].apply(normalize_book_name)
 
-        for book_name, group in self.novel_df.groupby("norm_book"):
-            idxs = group.index.tolist()
-            chunk_texts = group["chunk"].tolist()
-            chunk_embs = self.embeddings[idxs]
+        self.book_cache = {}
+        self._build_all_book_indices()
 
-            dim = chunk_embs.shape[1]
-            index = faiss.IndexFlatIP(dim)
+        # ===== Tuned thresholds =====
+        self.hard_sim_gate = 0.50
 
-            faiss.normalize_L2(chunk_embs)
-            index.add(chunk_embs)
+        self.strong_weighted = 0.50
+        self.medium_weighted = 0.40
 
-            self.book_cache[book_name] = {
+        self.sum_weighted_threshold = 0.90
+
+    def _build_all_book_indices(self):
+        for book in self.novel_df["norm_book"].unique():
+            sub = self.novel_df[self.novel_df["norm_book"] == book]
+            chunks = sub["chunk"].tolist()
+
+            embs = self.embedder.encode(chunks)
+            embs = np.array(embs).astype("float32")
+
+            index = faiss.IndexFlatL2(embs.shape[1])
+            index.add(embs)
+
+            self.book_cache[book] = {
                 "index": index,
-                "chunks": chunk_texts,
+                "chunks": chunks
             }
 
-        print(f"Built FAISS indices for {len(self.book_cache)} books.")
-
     def retrieve(self, book_name, query, k=5):
-        if book_name not in self.book_cache:
+        key = normalize_book_name(book_name)
+        if key not in self.book_cache:
             raise ValueError(f"Book '{book_name}' not found.")
 
-        data = self.book_cache[book_name]
-        index = data["index"]
-        chunks = data["chunks"]
+        index = self.book_cache[key]["index"]
+        chunks = self.book_cache[key]["chunks"]
 
-        q_emb = self.embedder.encode([query], normalize_embeddings=True)
-        q_emb = np.array(q_emb).astype("float32")
+        q_emb = self.embedder.encode([query]).astype("float32")
+        D, I = index.search(q_emb, k)
 
-        scores, indices = index.search(q_emb, k)
+        sims = 1 / (1 + D[0])
 
         results = []
-        for i, s in zip(indices[0], scores[0]):
-            results.append({"chunk": chunks[i], "similarity": float(s)})
+        for i, s in zip(I[0], sims):
+            results.append({
+                "chunk": chunks[i],
+                "similarity": float(s)
+            })
 
         return results
 
@@ -88,7 +78,7 @@ class ConsistencyChecker:
         return out["label"], float(out["score"])
 
     def predict_row(self, row, k=5):
-        book_name = normalize_book_name(row["book_name"])
+        book_name = row["book_name"]
         backstory = str(row["content"])
         caption = str(row.get("caption", ""))
 
@@ -97,12 +87,14 @@ class ConsistencyChecker:
         retrieved = self.retrieve(book_name, query, k=k)
 
         evidence = []
-        medium_hits = 0
+        contradiction_scores = []
+        contradiction_count = 0
 
         for r in retrieved:
             sim = r["similarity"]
+
             if sim < self.hard_sim_gate:
-                continue  # HARD IGNORE
+                continue
 
             label, score = self.nli_check(r["chunk"], backstory)
             weighted = sim * score
@@ -118,30 +110,60 @@ class ConsistencyChecker:
             evidence.append(rec)
 
             if label == "CONTRADICTION":
-                # Strong rule
-                if score >= self.strong_nli and sim >= self.strong_sim:
+                contradiction_scores.append(weighted)
+                contradiction_count += 1
+
+                # Strong single contradiction
+                if weighted >= self.strong_weighted:
                     return {
                         "label": 0,
-                        "reason": "Strong relevant contradiction.",
-                        "trigger": "strong",
+                        "reason": "Strong weighted contradiction.",
+                        "trigger": "strong_weighted",
                         "evidence": evidence
                     }
 
-                # Medium rule
-                if score >= self.medium_nli and sim >= self.medium_sim:
-                    medium_hits += 1
-
-        if medium_hits >= 2:
+        # No evidence survived → consistent
+        if len(evidence) == 0:
             return {
-                "label": 0,
-                "reason": "Multiple medium contradictions.",
-                "trigger": "multi",
+                "label": 1,
+                "reason": "No relevant evidence.",
+                "trigger": "no_evidence",
                 "evidence": evidence
             }
 
+        # If no contradictions at all → consistent
+        if contradiction_count == 0:
+            return {
+                "label": 1,
+                "reason": "No contradiction found (neutral/entailed).",
+                "trigger": "neutral_override",
+                "evidence": evidence
+            }
+
+        # 2+ medium contradictions → contradict
+        medium_hits = [w for w in contradiction_scores if w >= self.medium_weighted]
+        if len(medium_hits) >= 2:
+            return {
+                "label": 0,
+                "reason": "Multiple medium-strength contradictions.",
+                "trigger": "multi_medium",
+                "evidence": evidence
+            }
+
+        # Cumulative contradiction
+        sum_weighted = sum(contradiction_scores)
+        if sum_weighted >= self.sum_weighted_threshold:
+            return {
+                "label": 0,
+                "reason": "Cumulative weighted contradiction.",
+                "trigger": "sum_weighted",
+                "evidence": evidence
+            }
+
+        # Otherwise → consistent
         return {
-            "label": None,
-            "reason": "No strong contradiction.",
-            "trigger": "classifier",
+            "label": 1,
+            "reason": "Weak or insufficient contradiction evidence.",
+            "trigger": "weak_override",
             "evidence": evidence
         }

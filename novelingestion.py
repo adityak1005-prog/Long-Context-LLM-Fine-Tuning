@@ -3,8 +3,8 @@ import os
 
 NOVEL_GLOB = "dataset/Books/*.txt"
 
-CHUNK_SIZE = 200
-OVERLAP = 50
+CHUNK_SIZE = 400
+OVERLAP = 200
 
 def chunk_with_overlap(text, chunk_size=500, overlap=100):
     words = text.split()
